@@ -2,8 +2,10 @@
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
+from langchain_core.messages import AIMessage
 from langgraph.graph import StateGraph, END
-from typing import TypedDict
+from langgraph.graph.message import add_messages
+from typing import Annotated, TypedDict, Optional
 import requests
 import os
 from dotenv import load_dotenv
@@ -20,18 +22,28 @@ llm = ChatGoogleGenerativeAI(
 )
 
 # 3. Define State
+# Uses the standard LangGraph "messages" schema (list of BaseMessage, merged via
+# add_messages) so this graph works with LangGraph Studio's Chat tab, multi-turn
+# threads, and other tooling that expects that shape out of the box.
 class ChatState(TypedDict):
-    message: str
-    response: str
+    messages: Annotated[list, add_messages]
+    needs_tool: bool
+    amount: Optional[float]
+    from_cur: Optional[str]
+    to_cur: Optional[str]
+    tool_result: Optional[str]
 
 # 4. Define Nodes
 
 # --- Node 1: Agent ---
-def agent_node(state: dict) -> dict:
+def agent_node(state: ChatState) -> dict:
     """
     Agent checks if it's a currency conversion query.
     If yes, extracts amount/from_cur/to_cur as plain text.
+    If no, answers directly using the LLM's own knowledge.
     """
+    question = state["messages"][-1].content
+
     prompt = ChatPromptTemplate.from_template("""
     The user said: "{question}".
 
@@ -47,22 +59,27 @@ def agent_node(state: dict) -> dict:
     no_tool=<your natural response>
     """)
     chain = prompt | llm | StrOutputParser()
-    output = chain.invoke({"question": state["message"]}).strip()
+    output = chain.invoke({"question": question}).strip()
 
     if output.startswith("amount="):
-        parts = dict(item.split("=") for item in output.split(", "))
-        return {
-            "message": state["message"],
-            "response": "USE_TOOL",
-            "amount": float(parts["amount"]),
-            "from_cur": parts["from"],
-            "to_cur": parts["to"],
-        }
-    else:
-        return {"message": state["message"], "response": output.replace("no_tool=", "").strip()}
+        try:
+            parts = dict(item.split("=", 1) for item in output.split(", "))
+            return {
+                "needs_tool": True,
+                "amount": float(parts["amount"]),
+                "from_cur": parts["from"].upper(),
+                "to_cur": parts["to"].upper(),
+            }
+        except (ValueError, KeyError):
+            # Model didn't follow the format exactly; fall through to a direct answer
+            # instead of crashing the graph.
+            pass
+
+    answer = output.removeprefix("no_tool=").strip() or output
+    return {"needs_tool": False, "messages": [AIMessage(content=answer)]}
 
 # --- Node 2: ConvertCurrency tool ---
-def convert_currency(state: dict) -> dict:
+def convert_currency(state: ChatState) -> dict:
     """Dynamic currency conversion using Frankfurter API."""
     amount = state.get("amount", 1.0)
     from_cur = state.get("from_cur")
@@ -74,26 +91,26 @@ def convert_currency(state: dict) -> dict:
     if response.status_code == 200:
         data = response.json()
         rate = list(data["rates"].values())[0]
-        raw_response = f" {amount} {from_cur} = {rate:.2f} {to_cur}"
+        tool_result = f"{amount} {from_cur} = {rate:.2f} {to_cur}"
     else:
-        raw_response = "Error fetching conversion rate."
+        tool_result = "Error fetching conversion rate."
 
-    return {"message": state["message"], "response": raw_response}
+    return {"tool_result": tool_result}
 
 
-def response_agent_node(state: dict) -> dict:
-    """Refines the response from currency_tool into human-readable text."""
+def response_agent_node(state: ChatState) -> dict:
+    """Refines the response from convert_currency into human-readable text."""
     prompt_text = f"""
-    Here is a currency conversion result: '{state['response']}'.
+    Here is a currency conversion result: '{state['tool_result']}'.
     Please convert it into a clear, human-readable sentence.
     """
     chain = llm | StrOutputParser()
     refined_response = chain.invoke(prompt_text).strip()
-    return {"message": state["message"], "response": refined_response}
+    return {"messages": [AIMessage(content=refined_response)]}
 
 # 5. Build Graph
 # --- Build the Graph ---
-workflow = StateGraph(dict)
+workflow = StateGraph(ChatState)
 
 # Add nodes
 workflow.add_node("agent", agent_node)
@@ -102,8 +119,8 @@ workflow.add_node("response_agent", response_agent_node)
 
 
 # Conditional routing function
-def route_condition(state: dict) -> str:
-    if state["response"] == "USE_TOOL":
+def route_condition(state: ChatState) -> str:
+    if state.get("needs_tool"):
         return "convert_currency_tool"
     else:
         return END
@@ -128,5 +145,3 @@ workflow.set_entry_point("agent")
 
 # Compile
 app = workflow.compile()
-
-
